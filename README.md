@@ -20,13 +20,45 @@ authoritative *as-of* date we declare to customers:
 > *"Bundle 6.0 (July 2026) resolves the CVEs present in the public Aqua Trivy database as of
 > `<UpdatedAt>`."*
 
+## What CVE data is in the Trivy DB
+
+The Trivy vulnerability DB is **not a single CVE feed**: Aqua builds it (repo
+[aquasecurity/trivy-db](https://github.com/aquasecurity/trivy-db)) by aggregating many public advisory
+sources, normalised by CVE / advisory ID. Roughly:
+
+| Kind of source                   | Upstream databases                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| General CVE data                 | [NVD](https://nvd.nist.gov/) (NIST's enrichment of the [MITRE CVE list](https://www.cve.org/): descriptions, CVSS, CWE) — used as fallback for severity/scores                                                                                                                                                                                                                                 |
+| OS packages (distro advisories)  | Red Hat (OVAL / Security Data), Debian Security Tracker, Ubuntu CVE Tracker, Alpine secdb, Amazon Linux Security Center, Oracle Linux OVAL, SUSE CVRF, AlmaLinux Errata, Rocky Linux UpdateInfo, Azure Linux / CBL-Mariner, Photon OS, Arch Linux, Wolfi / Chainguard, …                                                                                                                       |
+| Application / language libraries | [GitHub Advisory Database](https://github.com/advisories) (GHSA: Maven, npm, pip, NuGet, Go, RubyGems, Composer, Pub, Erlang, Swift), [Go Vulnerability Database](https://pkg.go.dev/vuln/), [OSV](https://osv.dev/) (crates.io), Ruby Advisory Database, PHP Security Advisories, Node.js Security WG, [GitLab Advisory Database](https://gitlab.com/gitlab-org/advisories-community) (C/C++) |
+| Other                            | Kubernetes Official CVE feed                                                                                                                                                                                                                                                                                                                                                                   |
+
+For an OS package Trivy uses the **distro vendor's** advisory and severity (e.g. Red Hat may rate a CVE
+*Low* where NVD says *High*); for libraries (JARs, npm, …) it uses mainly **GHSA**. NVD is the fallback
+when the vendor gives no severity. The authoritative, always-current list is Trivy's
+[vulnerability data sources](https://trivy.dev/latest/docs/scanner/vulnerability/) page.
+
+The **Java DB** (`trivy-java-db`) is *not* a CVE database: it is an index of Maven Central artifacts
+and their SHA-1 digests, used only to identify JARs that lack `pom.properties`. Java CVEs come from
+GHSA (Maven), inside the vulnerability DB.
+
 ## Layout of a snapshot (one GitHub Release per snapshot, tag = `YYYY.MM`)
 
-| Asset | Contents |
-|-------|----------|
-| `trivy-db-<tag>.tar.gz`       | vulnerability DB (`db/`)      |
-| `trivy-java-db-<tag>.tar.gz`  | Java index DB (`java-db/`)    |
-| `snapshot-manifest-<tag>.json`| `dbUpdatedAt`, `javaDbUpdatedAt`, `trivyVersion`, `dbSchema`, `capturedAt` |
+| Asset                          | Contents                                                                                                     |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| `trivy-db-<tag>.tar.gz`        | vulnerability DB (`db/`)                                                                                     |
+| `trivy-java-db-<tag>.tar.gz`   | Java index DB (`java-db/`)                                                                                   |
+| `snapshot-manifest-<tag>.json` | `dbUpdatedAt`, `javaDbUpdatedAt`, `trivyVersion`, `dbSchema`, `capturedAt`, `source.dbDigest`/`javaDbDigest` |
+
+### Which upstream DB version is it?
+
+Aqua does not number DB builds: the only "version" is the schema tag (`:2`), which is a moving pointer.
+The exact build is identified by **`UpdatedAt`** plus the **OCI digest** of the artifact Aqua published.
+The snapshot job resolves `ghcr.io/aquasecurity/trivy-db:2` (and `trivy-java-db:1`) to its digest
+*before* downloading, then downloads **by digest**, so the reference written in the release notes and
+manifest — e.g. `ghcr.io/aquasecurity/trivy-db@sha256:dcd9…72ee` — is exactly what was archived. It can
+be compared against Aqua's [package versions](https://github.com/aquasecurity/trivy-db/pkgs/container/trivy-db)
+(old digests are typically garbage-collected upstream, which is why we archive the content).
 
 `db` and `java-db` are separate assets so neither approaches GitHub's 2 GiB per-file limit.
 Release assets do not count toward repo size and are not billed, so retention is cheap.
