@@ -19,7 +19,7 @@
 # WHAT IT PRODUCES  (one GitHub Release per snapshot, tag = YYYY.MM)
 #   trivy-db-<tag>.tar.gz         the vulnerability DB      (cache-dir/db/*)
 #   trivy-java-db-<tag>.tar.gz    the Java index DB         (cache-dir/java-db/*)
-#   snapshot-manifest-<tag>.json  dbUpdatedAt / javaDbUpdatedAt / trivyVersion / dbSchema / ...
+#   snapshot-manifest-<tag>.json  dbUpdatedAt / javaDbUpdatedAt / trivyVersion / dbSchema / OCI digests / ...
 #   (db and java-db are separate assets so neither ever approaches the 2 GiB per-file cap)
 #
 # Trivy resolution: uses a local `trivy` binary if present, otherwise falls back to the
@@ -94,16 +94,44 @@ echo "  Trivy       : $TRIVY_SOURCE"
 echo "  Cache (temp): $CACHE_DIR"
 echo ""
 
-# 1) Download both databases into the isolated cache (no scan).
+# 1) Pin the exact DB artifacts. The schema tags (:2 / :1) are moving pointers, so resolve each
+#    to its immutable OCI manifest digest first, then download BY DIGEST: the digest recorded in
+#    the manifest/release is then guaranteed to be exactly what was archived (no race with the
+#    ~6h re-push, and no ambiguity from Trivy's default mirror.gcr.io, whose digests differ).
+DB_REPO="ghcr.io/aquasecurity/trivy-db"
+DB_TAG="2"
+JAVADB_REPO="ghcr.io/aquasecurity/trivy-java-db"
+JAVADB_TAG="1"
+
+# resolve_digest <ghcr.io/owner/name> <tag> -> sha256:... (anonymous pull token, HEAD on manifest)
+resolve_digest() {
+    local path="${1#ghcr.io/}" tag="$2" token digest
+    token="$(curl -fsSL "https://ghcr.io/token?scope=repository:${path}:pull" | jq -r '.token')"
+    digest="$(curl -fsSI \
+        -H "Authorization: Bearer ${token}" \
+        -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+        "https://ghcr.io/v2/${path}/manifests/${tag}" \
+        | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')"
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo -e "${RED}✗ cannot resolve digest of $1:$2${NC}" >&2; return 1; }
+    echo "$digest"
+}
+command -v curl >/dev/null 2>&1 || { echo -e "${RED}✗ 'curl' is required${NC}"; exit 1; }
+DB_DIGEST="$(resolve_digest "$DB_REPO" "$DB_TAG")"
+JAVADB_DIGEST="$(resolve_digest "$JAVADB_REPO" "$JAVADB_TAG")"
+echo "  DB      : ${DB_REPO}:${DB_TAG} -> ${DB_DIGEST}"
+echo "  Java DB : ${JAVADB_REPO}:${JAVADB_TAG} -> ${JAVADB_DIGEST}"
+echo ""
+
+# 2) Download both databases (by digest) into the isolated cache (no scan).
 echo -e "${GREEN}▶ Downloading vulnerability DB...${NC}"
-"${TRIVY[@]}" image --download-db-only
+"${TRIVY[@]}" image --download-db-only --db-repository "${DB_REPO}@${DB_DIGEST}"
 echo -e "${GREEN}▶ Downloading Java index DB...${NC}"
-"${TRIVY[@]}" image --download-java-db-only
+"${TRIVY[@]}" image --download-java-db-only --java-db-repository "${JAVADB_REPO}@${JAVADB_DIGEST}"
 
 [[ -f "$CACHE_DIR/db/metadata.json"      ]] || { echo -e "${RED}✗ vuln DB metadata missing${NC}"; exit 1; }
 [[ -f "$CACHE_DIR/java-db/metadata.json" ]] || { echo -e "${RED}✗ java DB metadata missing${NC}"; exit 1; }
 
-# 2) Read the authoritative as-of timestamps and schema versions from the DB metadata.
+# 3) Read the authoritative as-of timestamps and schema versions from the DB metadata.
 DB_UPDATED_AT="$(jq -r '.UpdatedAt // .updatedAt // "unknown"'     "$CACHE_DIR/db/metadata.json")"
 DB_SCHEMA="$(jq -r     '.Version   // .version   // "unknown"'     "$CACHE_DIR/db/metadata.json")"
 JAVADB_UPDATED_AT="$(jq -r '.UpdatedAt // .updatedAt // "unknown"' "$CACHE_DIR/java-db/metadata.json")"
@@ -111,7 +139,7 @@ JAVADB_SCHEMA="$(jq -r '.Version // .version // "unknown"'         "$CACHE_DIR/j
 TRIVY_VERSION="$("${TRIVY[@]}" --version | awk '/^Version:/{print $2; exit}')"
 [[ -n "$CAPTURED_AT" ]] || CAPTURED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-# 3) Manifest -- the machine-readable declaration that travels with the snapshot.
+# 4) Manifest -- the machine-readable declaration that travels with the snapshot.
 cat > "$OUT_DIR/snapshot-manifest-${TAG}.json" <<EOF
 {
   "tag": "${TAG}",
@@ -122,13 +150,15 @@ cat > "$OUT_DIR/snapshot-manifest-${TAG}.json" <<EOF
   "trivyVersion": "${TRIVY_VERSION}",
   "capturedAt": "${CAPTURED_AT}",
   "source": {
-    "db": "ghcr.io/aquasecurity/trivy-db:2",
-    "javaDb": "ghcr.io/aquasecurity/trivy-java-db:1"
+    "db": "${DB_REPO}:${DB_TAG}",
+    "dbDigest": "${DB_DIGEST}",
+    "javaDb": "${JAVADB_REPO}:${JAVADB_TAG}",
+    "javaDbDigest": "${JAVADB_DIGEST}"
   }
 }
 EOF
 
-# 4) Package db and java-db as SEPARATE tarballs (keeps each well under the 2 GiB asset cap).
+# 5) Package db and java-db as SEPARATE tarballs (keeps each well under the 2 GiB asset cap).
 #    Archive relative to the cache dir so the tree unpacks straight back into a Trivy cache.
 echo -e "${GREEN}▶ Packaging assets...${NC}"
 tar -C "$CACHE_DIR" -czf "$OUT_DIR/trivy-db-${TAG}.tar.gz"      db
@@ -149,6 +179,8 @@ echo ""
 echo -e "${YELLOW}Snapshot ${TAG}:${NC}"
 printf "  %-18s %s\n" "DB UpdatedAt:"      "$DB_UPDATED_AT   (schema v$DB_SCHEMA)"
 printf "  %-18s %s\n" "Java DB UpdatedAt:" "$JAVADB_UPDATED_AT   (schema v$JAVADB_SCHEMA)"
+printf "  %-18s %s\n" "DB artifact:"       "${DB_REPO}@${DB_DIGEST}"
+printf "  %-18s %s\n" "Java DB artifact:"  "${JAVADB_REPO}@${JAVADB_DIGEST}"
 printf "  %-18s %s\n" "Trivy version:"     "$TRIVY_VERSION"
 printf "  %-18s %s\n" "Captured at:"       "$CAPTURED_AT"
 ls -lh "$OUT_DIR" | awk 'NR>1{printf "  %-32s %s\n", $9, $5}'
@@ -162,7 +194,7 @@ if [[ "$DRY_RUN" == true ]]; then
     exit 0
 fi
 
-# 5) Publish the GitHub Release. The release notes ARE the human-readable declaration.
+# 6) Publish the GitHub Release. The release notes ARE the human-readable declaration.
 REPO_ARG=(); [[ -n "$REPO" ]] && REPO_ARG=(--repo "$REPO")
 NOTES=$(cat <<EOF
 Frozen snapshot of the public Aqua Security Trivy databases.
@@ -170,6 +202,8 @@ Frozen snapshot of the public Aqua Security Trivy databases.
 - **Public DB as-of (UpdatedAt): \`${DB_UPDATED_AT}\`** ← the date this snapshot certifies CVE knowledge to
 - Java index DB UpdatedAt: \`${JAVADB_UPDATED_AT}\`
 - DB schema: v${DB_SCHEMA} · Java DB schema: v${JAVADB_SCHEMA}
+- Upstream DB artifact: \`${DB_REPO}@${DB_DIGEST}\`
+- Upstream Java DB artifact: \`${JAVADB_REPO}@${JAVADB_DIGEST}\`
 - Produced with Trivy \`${TRIVY_VERSION}\` (frozen scans must run with a Trivy that supports schema v${DB_SCHEMA})
 - Captured at: \`${CAPTURED_AT}\`
 EOF
